@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 
 #include "fel_lib.h"
 #include "progress.h"
@@ -26,8 +27,32 @@
 
 /*****************************************************************************/
 
+/* SPI-NAND Commands */
+#define SPINAND_CMD_GET_FEATURE		0x0F
+#define SPINAND_CMD_SET_FEATURE		0x1F
+#define SPINAND_CMD_PAGE_READ		0x13
+#define SPINAND_CMD_READ_CACHE		0x03  /* Normal read, no dummy */
+#define SPINAND_CMD_READ_CACHE_FAST	0x0B  /* Fast read, 1 dummy byte */
+#define SPINAND_CMD_READ_CACHE_X2	0x3B
+#define SPINAND_CMD_READ_CACHE_X4	0x6B
+#define SPINAND_CMD_READID		0x9F
+
+/* SPI-NAND Feature Registers */
+#define SPINAND_FEATURE_STATUS		0xC0
+#define SPINAND_STATUS_BUSY		(1 << 0)
+#define SPINAND_STATUS_ECC_MASK		(3 << 4)
+#define SPINAND_STATUS_FAIL		(1 << 2)
+
+typedef enum {
+	FLASH_TYPE_NOR,
+	FLASH_TYPE_NAND
+} spi_flash_type_t;
+
 typedef struct {
 	uint32_t  id;
+	spi_flash_type_t type;
+	char     *text_description;
+	/* SPI-NOR specific fields */
 	uint8_t   write_enable_cmd;
 	uint8_t   large_erase_cmd;
 	uint32_t  large_erase_size;
@@ -35,33 +60,50 @@ typedef struct {
 	uint32_t  small_erase_size;
 	uint8_t   program_cmd;
 	uint32_t  program_size;
-	char     *text_description;
+	/* SPI-NAND specific fields */
+	uint32_t  page_size;
+	uint32_t  oob_size;
+	uint32_t  pages_per_block;
+	uint32_t  block_count;
 } spi_flash_info_t;
 
 spi_flash_info_t spi_flash_info[] = {
-	{ .id = 0xEF40, .write_enable_cmd = 0x6,
+	/* SPI-NOR flash chips */
+	{ .id = 0xEF40, .type = FLASH_TYPE_NOR, .write_enable_cmd = 0x6,
 	  .large_erase_cmd = 0xD8, .large_erase_size = 64 * 1024,
 	  .small_erase_cmd = 0x20, .small_erase_size =  4 * 1024,
 	  .program_cmd = 0x02, .program_size = 256,
 	  .text_description = "Winbond W25Qxx" },
-	{ .id = 0xC220, .write_enable_cmd = 0x6,
+	{ .id = 0xC220, .type = FLASH_TYPE_NOR, .write_enable_cmd = 0x6,
 	  .large_erase_cmd = 0xD8, .large_erase_size = 64 * 1024,
 	  .small_erase_cmd = 0x20, .small_erase_size =  4 * 1024,
 	  .program_cmd = 0x02, .program_size = 256,
 	  .text_description = "Macronix MX25Lxxxx" },
-	{ .id = 0x1C70, .write_enable_cmd = 0x6,
+	{ .id = 0x1C70, .type = FLASH_TYPE_NOR, .write_enable_cmd = 0x6,
 	  .large_erase_cmd = 0xD8, .large_erase_size = 64 * 1024,
 	  .small_erase_cmd = 0x20, .small_erase_size =  4 * 1024,
 	  .program_cmd = 0x02, .program_size = 256,
 	  .text_description = "Eon EN25QHxx" },
+	/* SPI-NAND flash chips */
+	{ .id = 0xC801, .type = FLASH_TYPE_NAND,
+	  .page_size = 2048, .oob_size = 64,
+	  .pages_per_block = 64, .block_count = 1024,
+	  .text_description = "ESMT F50L1G41LB (128MB)" },
 };
 
-spi_flash_info_t default_spi_flash_info = {
-	.id = 0x0000, .write_enable_cmd = 0x6,
+spi_flash_info_t default_spi_nor_info = {
+	.id = 0x0000, .type = FLASH_TYPE_NOR, .write_enable_cmd = 0x6,
 	.large_erase_cmd = 0xD8, .large_erase_size = 64 * 1024,
 	.small_erase_cmd = 0x20, .small_erase_size =  4 * 1024,
 	.program_cmd = 0x02, .program_size = 256,
-	.text_description = "Unknown",
+	.text_description = "Unknown NOR",
+};
+
+spi_flash_info_t default_spi_nand_info = {
+	.id = 0x0000, .type = FLASH_TYPE_NAND,
+	.page_size = 2048, .oob_size = 64,
+	.pages_per_block = 64, .block_count = 1024,
+	.text_description = "Unknown NAND",
 };
 
 /*****************************************************************************/
@@ -303,14 +345,239 @@ static void prepare_spi_batch_data_transfer(feldev_handle *dev, uint32_t buf)
 }
 
 /*
- * Read data from the SPI flash. Use the first 4KiB of SRAM as the data buffer.
+ * Helper function to find flash info by ID
  */
-void aw_fel_spiflash_read(feldev_handle *dev,
-			  uint32_t offset, void *buf, size_t len,
-			  progress_cb_t progress)
+static spi_flash_info_t *get_flash_info(uint32_t id)
+{
+	unsigned int i;
+	uint16_t id_short = (id >> 8) & 0xFFFF;
+	
+	for (i = 0; i < sizeof(spi_flash_info) / sizeof(spi_flash_info[0]); i++) {
+		if ((spi_flash_info[i].id & 0xFFFF) == id_short)
+			return &spi_flash_info[i];
+	}
+	
+	/* Detect type based on ID pattern - NAND typically has different ID structure */
+	/* For NAND, byte 2 typically indicates capacity/type, while NOR uses different patterns */
+	uint8_t mfr_id = (id >> 16) & 0xFF;
+	uint8_t dev_id = (id >> 8) & 0xFF;
+	
+	/* Common NAND manufacturer IDs with NAND-specific device IDs */
+	if ((mfr_id == 0xEF && dev_id >= 0xAA) ||  /* Winbond NAND */
+	    (mfr_id == 0xC8 && dev_id >= 0x10 && dev_id <= 0x51) ||  /* GigaDevice NAND */
+	    (mfr_id == 0x2C && dev_id >= 0x20 && dev_id <= 0x25)) {  /* Micron NAND */
+		return &default_spi_nand_info;
+	}
+	
+	return &default_spi_nor_info;
+}
+
+/*
+ * Read SPI-NAND status register
+ */
+static uint8_t spinand_read_status(feldev_handle *dev, uint8_t *cmdbuf, 
+				    soc_info_t *soc_info)
+{
+	/* Get Feature (Status Register): 0x0F + 1 byte register address + 1 byte data */
+	memset(cmdbuf, 0, 7);
+	cmdbuf[0] = 0;  /* Length high byte */
+	cmdbuf[1] = 3;  /* Length low byte (1 cmd + 1 addr + 1 data) */
+	cmdbuf[2] = SPINAND_CMD_GET_FEATURE;  /* 0x0F */
+	cmdbuf[3] = SPINAND_FEATURE_STATUS;    /* 0xC0 - status register address */
+	cmdbuf[4] = 0;  /* Placeholder for returned status byte */
+	cmdbuf[5] = 0;  /* End marker high byte */
+	cmdbuf[6] = 0;  /* End marker low byte */
+	
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 7);
+	aw_fel_remotefunc_execute(dev, NULL);
+	aw_fel_read(dev, soc_info->spl_addr, cmdbuf, 7);
+	
+	return cmdbuf[4];
+}
+
+/*
+ * Wait for SPI-NAND operation to complete
+ */
+static void spinand_wait_ready(feldev_handle *dev, uint8_t *cmdbuf, 
+			       soc_info_t *soc_info)
+{
+	uint8_t status;
+	int timeout = 1000;
+	
+	do {
+		status = spinand_read_status(dev, cmdbuf, soc_info);
+		if (!(status & SPINAND_STATUS_BUSY))
+			break;
+		timeout--;
+	} while (timeout > 0);
+	
+	if (timeout == 0) {
+		fprintf(stderr, "SPI-NAND: timeout waiting for ready\n");
+	}
+}
+
+/*
+ * Check if a block is bad by reading the OOB area
+ * According to ESMT F50L1G41LB datasheet:
+ * - Check 1st byte of spare area (byte 2048) in page 0 or page 1 of the block
+ * - If ≠ 0xFF, block is bad
+ */
+static bool spinand_is_bad_block(feldev_handle *dev, uint32_t block_addr,
+				  spi_flash_info_t *flash_info)
 {
 	soc_info_t *soc_info = dev->soc_info;
-	void *backup = backup_sram(dev);
+	uint32_t pages_per_block = flash_info->pages_per_block;
+	uint32_t page_size = flash_info->page_size;
+	size_t max_chunk_size = soc_info->scratch_addr - soc_info->spl_addr;
+	if (max_chunk_size > 0x1000)
+		max_chunk_size = 0x1000;
+	if (max_chunk_size > 256)
+		max_chunk_size = 256;
+	
+	uint8_t *cmdbuf = malloc(max_chunk_size);
+	bool is_bad = false;
+	
+	/* Check page 0 and page 1 of the block */
+	for (int page_in_block = 0; page_in_block < 2; page_in_block++) {
+		uint32_t page_addr = block_addr * pages_per_block + page_in_block;
+		
+		/* Step 1: Issue PAGE READ (0x13) for the page */
+		memset(cmdbuf, 0, 16);
+		cmdbuf[0] = 0;
+		cmdbuf[1] = 4;
+		cmdbuf[2] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
+		cmdbuf[3] = (page_addr >> 16) & 0xFF;
+		cmdbuf[4] = (page_addr >> 8) & 0xFF;
+		cmdbuf[5] = page_addr & 0xFF;
+		cmdbuf[6] = 0;  /* End marker */
+		cmdbuf[7] = 0;
+		
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 16);
+		aw_fel_remotefunc_execute(dev, NULL);
+		
+		/* Step 2: Wait for page read to complete */
+		spinand_wait_ready(dev, cmdbuf, soc_info);
+		
+		/* Step 3: Read byte 2048 (1st OOB byte) using READ FROM CACHE FAST (0x0B) */
+		memset(cmdbuf, 0, 32);
+		cmdbuf[0] = 0;
+		cmdbuf[1] = 5;  /* cmd + 2 addr + 1 dummy + 1 data */
+		cmdbuf[2] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B */
+		cmdbuf[3] = (page_size >> 8) & 0xFF;  /* Column address = 2048 (start of OOB) */
+		cmdbuf[4] = page_size & 0xFF;
+		cmdbuf[5] = 0;  /* Dummy byte */
+		cmdbuf[6] = 0;  /* Bad block marker will be read here */
+		cmdbuf[7] = 0;  /* End marker */
+		cmdbuf[8] = 0;
+		
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 9);
+		aw_fel_remotefunc_execute(dev, NULL);
+		aw_fel_read(dev, soc_info->spl_addr, cmdbuf, 9);
+		
+		uint8_t bad_block_marker = cmdbuf[6];
+		
+		/* If marker is not 0xFF, block is bad */
+		if (bad_block_marker != 0xFF) {
+			is_bad = true;
+			break;  /* No need to check page 1 if page 0 already marked bad */
+		}
+	}
+	
+	free(cmdbuf);
+	return is_bad;
+}
+
+/*
+ * Read a page from SPI-NAND flash
+ */
+static void spinand_read_page(feldev_handle *dev, uint32_t page_addr, 
+			      void *buf, size_t len)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	size_t max_chunk_size = soc_info->scratch_addr - soc_info->spl_addr;
+	if (max_chunk_size > 0x1000)
+		max_chunk_size = 0x1000;
+	
+	uint8_t *cmdbuf = malloc(max_chunk_size);
+	uint8_t *buf8 = (uint8_t *)buf;
+	
+	/* Step 1: Page Read to Cache (0x13) - send 24-bit row address */
+	cmdbuf[0] = 0;  /* High byte of length */
+	cmdbuf[1] = 4;  /* Low byte of length (1 cmd + 3 address bytes) */
+	cmdbuf[2] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
+	cmdbuf[3] = (page_addr >> 16) & 0xFF;  /* Row address bits [23:16] */
+	cmdbuf[4] = (page_addr >> 8) & 0xFF;   /* Row address bits [15:8] */
+	cmdbuf[5] = page_addr & 0xFF;          /* Row address bits [7:0] */
+	cmdbuf[6] = 0;  /* End marker high byte */
+	cmdbuf[7] = 0;  /* End marker low byte */
+	
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 16);
+	aw_fel_remotefunc_execute(dev, NULL);
+	
+	/* Step 2: Wait for page read to complete */
+	spinand_wait_ready(dev, cmdbuf, soc_info);
+	
+	/* Step 3: Read from Cache - read in chunks if necessary */
+	uint32_t offset_in_page = 0;
+	while (len > 0) {
+		size_t chunk_size = len;
+		if (chunk_size > max_chunk_size - 12)
+			chunk_size = max_chunk_size - 12;
+		
+		memset(cmdbuf, 0, max_chunk_size);
+		/* Read Cache FAST command: 0x0B + 2 byte column address + 1 dummy byte + data */
+		cmdbuf[0] = (chunk_size + 4) >> 8;
+		cmdbuf[1] = (chunk_size + 4);
+		cmdbuf[2] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B - fast read with dummy byte */
+		cmdbuf[3] = (offset_in_page >> 8) & 0xFF;  /* Column address bits [15:8] (only [11:8] used) */
+		cmdbuf[4] = offset_in_page & 0xFF;         /* Column address bits [7:0] */
+		cmdbuf[5] = 0;  /* Dummy byte (required for 0x0B fast read) */
+		/* Data will be read starting from here */
+		
+		/* Add end marker for batch command */
+		size_t cmd_end = 6 + chunk_size;
+		cmdbuf[cmd_end] = 0;
+		cmdbuf[cmd_end + 1] = 0;
+		
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, cmd_end + 2);
+		aw_fel_remotefunc_execute(dev, NULL);
+		aw_fel_read(dev, soc_info->spl_addr + 6, buf8, chunk_size);
+		
+		len -= chunk_size;
+		offset_in_page += chunk_size;
+		buf8 += chunk_size;
+	}
+	
+	free(cmdbuf);
+}
+
+/*
+ * Detect flash type (NOR or NAND) by reading JEDEC ID
+ * SPI-NAND Read ID: 0x9F 0x00 [5 ID bytes: mfr, device, 3rd, 4th, 5th]
+ */
+static spi_flash_info_t *detect_flash_type(feldev_handle *dev)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	/* Command format: length(2) + 0x9F + 0x00 + 5 ID bytes = 9 bytes total */
+	unsigned char buf[12] = { 0, 7, 0x9F, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+	
+	aw_fel_write(dev, buf, soc_info->spl_addr, sizeof(buf));
+	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
+	aw_fel_remotefunc_execute(dev, NULL);
+	aw_fel_read(dev, soc_info->spl_addr, buf, sizeof(buf));
+	
+	/* buf[4]=manufacturer, buf[5]=device, buf[6]=3rd ID, buf[7]=4th ID, buf[8]=5th ID */
+	uint32_t id = (buf[4] << 16) | (buf[5] << 8) | buf[6];
+	return get_flash_info(id);
+}
+
+/*
+ * Read data from SPI-NOR flash
+ */
+static void spi_nor_read(feldev_handle *dev, uint32_t offset, void *buf, 
+			 size_t len, progress_cb_t progress)
+{
+	soc_info_t *soc_info = dev->soc_info;
 	uint8_t *buf8 = (uint8_t *)buf;
 	size_t max_chunk_size = soc_info->scratch_addr - soc_info->spl_addr;
 	if (max_chunk_size > 0x1000)
@@ -318,9 +585,6 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 	uint8_t *cmdbuf = malloc(max_chunk_size);
 	memset(cmdbuf, 0, max_chunk_size);
 	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, max_chunk_size);
-
-	if (!spi0_init(dev))
-		return;
 
 	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
 
@@ -333,7 +597,7 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 		memset(cmdbuf, 0, max_chunk_size);
 		cmdbuf[0] = (chunk_size + 4) >> 8;
 		cmdbuf[1] = (chunk_size + 4);
-		cmdbuf[2] = 3;
+		cmdbuf[2] = 3;  /* READ command for NOR */
 		cmdbuf[3] = offset >> 16;
 		cmdbuf[4] = offset >> 8;
 		cmdbuf[5] = offset;
@@ -352,6 +616,127 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 	}
 
 	free(cmdbuf);
+}
+
+/*
+ * Read data from SPI-NAND flash with bad block checking
+ */
+static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf, 
+			  size_t len, spi_flash_info_t *flash_info, 
+			  progress_cb_t progress)
+{
+	uint8_t *buf8 = (uint8_t *)buf;
+	uint32_t page_size = flash_info->page_size;
+	uint32_t pages_per_block = flash_info->pages_per_block;
+	uint32_t page_addr = offset / page_size;
+	uint32_t page_offset = offset % page_size;
+	uint32_t last_checked_block = 0xFFFFFFFF;
+	int bad_block_count = 0;
+	
+	prepare_spi_batch_data_transfer(dev, dev->soc_info->spl_addr);
+	progress_start(progress, len);
+	
+	/* Read first partial page if offset is not page-aligned */
+	if (page_offset != 0) {
+		size_t read_size = page_size - page_offset;
+		if (read_size > len)
+			read_size = len;
+		
+		/* Check for bad block when entering a new block */
+		uint32_t block_addr = page_addr / pages_per_block;
+		if (block_addr != last_checked_block) {
+			if (spinand_is_bad_block(dev, block_addr, flash_info)) {
+				fprintf(stderr, "Warning: Bad block %u detected (page %u). Reading anyway (raw dump).\n",
+					block_addr, page_addr);
+				bad_block_count++;
+			}
+			last_checked_block = block_addr;
+		}
+		
+		uint8_t *page_buf = malloc(page_size);
+		spinand_read_page(dev, page_addr, page_buf, page_size);
+		memcpy(buf8, page_buf + page_offset, read_size);
+		free(page_buf);
+		
+		buf8 += read_size;
+		len -= read_size;
+		page_addr++;
+		progress_update(read_size);
+	}
+	
+	/* Read full pages */
+	while (len >= page_size) {
+		/* Check for bad block when entering a new block */
+		uint32_t block_addr = page_addr / pages_per_block;
+		if (block_addr != last_checked_block) {
+			if (spinand_is_bad_block(dev, block_addr, flash_info)) {
+				fprintf(stderr, "Warning: Bad block %u detected (page %u). Reading anyway (raw dump).\n",
+					block_addr, page_addr);
+				bad_block_count++;
+			}
+			last_checked_block = block_addr;
+		}
+		
+		spinand_read_page(dev, page_addr, buf8, page_size);
+		buf8 += page_size;
+		len -= page_size;
+		page_addr++;
+		progress_update(page_size);
+	}
+	
+	/* Read final partial page */
+	if (len > 0) {
+		/* Check for bad block when entering a new block */
+		uint32_t block_addr = page_addr / pages_per_block;
+		if (block_addr != last_checked_block) {
+			if (spinand_is_bad_block(dev, block_addr, flash_info)) {
+				fprintf(stderr, "Warning: Bad block %u detected (page %u). Reading anyway (raw dump).\n",
+					block_addr, page_addr);
+				bad_block_count++;
+			}
+			last_checked_block = block_addr;
+		}
+		
+		uint8_t *page_buf = malloc(page_size);
+		spinand_read_page(dev, page_addr, page_buf, page_size);
+		memcpy(buf8, page_buf, len);
+		free(page_buf);
+		progress_update(len);
+	}
+	
+	if (bad_block_count > 0) {
+		fprintf(stderr, "\nTotal bad blocks encountered: %d\n", bad_block_count);
+	}
+}
+
+/*
+ * Read data from the SPI flash. Use the first 4KiB of SRAM as the data buffer.
+ * Automatically detects and supports both SPI-NOR and SPI-NAND.
+ */
+void aw_fel_spiflash_read(feldev_handle *dev,
+			  uint32_t offset, void *buf, size_t len,
+			  progress_cb_t progress)
+{
+	void *backup = backup_sram(dev);
+
+	if (!spi0_init(dev)) {
+		restore_sram(dev, backup);
+		return;
+	}
+
+	/* Detect flash type */
+	spi_flash_info_t *flash_info = detect_flash_type(dev);
+	
+	printf("Detected %s flash: %s\n", 
+	       flash_info->type == FLASH_TYPE_NAND ? "NAND" : "NOR",
+	       flash_info->text_description);
+	
+	if (flash_info->type == FLASH_TYPE_NAND) {
+		spi_nand_read(dev, offset, buf, len, flash_info, progress);
+	} else {
+		spi_nor_read(dev, offset, buf, len, progress);
+	}
+
 	restore_sram(dev, backup);
 }
 
@@ -439,7 +824,7 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 	void *backup = backup_sram(dev);
 	uint8_t *buf8 = (uint8_t *)buf;
 
-	spi_flash_info_t *flash_info = &default_spi_flash_info; /* FIXME */
+	spi_flash_info_t *flash_info = &default_spi_nor_info; /* FIXME: detect flash type */
 
 	if ((offset % flash_info->small_erase_size) != 0) {
 		fprintf(stderr, "aw_fel_spiflash_write: 'addr' must be %d bytes aligned\n",
@@ -484,12 +869,13 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 
 /*
  * Use the read JEDEC ID (9Fh) command.
+ * SPI-NAND Read ID: 0x9F 0x00 [5 ID bytes: mfr, device, 3rd, 4th, 5th]
  */
 void aw_fel_spiflash_info(feldev_handle *dev)
 {
 	soc_info_t *soc_info = dev->soc_info;
 	const char *manufacturer;
-	unsigned char buf[] = { 0, 4, 0x9F, 0, 0, 0, 0x0, 0x0 };
+	unsigned char buf[12] = { 0, 7, 0x9F, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
 	void *backup = backup_sram(dev);
 
 	if (!spi0_init(dev))
@@ -502,29 +888,67 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 
 	restore_sram(dev, backup);
 
+	/* buf[4]=manufacturer, buf[5]=device, buf[6]=3rd ID, buf[7]=4th ID, buf[8]=5th ID */
 	/* Assume that the MISO pin is either pulled up or down */
-	if (buf[5] == 0x00 || buf[5] == 0xFF) {
+	if (buf[4] == 0x00 || buf[4] == 0xFF) {
 		printf("No SPI flash detected.\n");
 		return;
 	}
 
-	switch (buf[3]) {
+	uint32_t id = (buf[4] << 16) | (buf[5] << 8) | buf[6];
+	spi_flash_info_t *flash_info = get_flash_info(id);
+
+	switch (buf[4]) {
 	case 0xEF:
 		manufacturer = "Winbond";
 		break;
 	case 0xC2:
 		manufacturer = "Macronix";
 		break;
+	case 0xC8:
+		/* C8 is used by both GigaDevice and ESMT */
+		if (buf[5] == 0x01)
+			manufacturer = "ESMT";
+		else
+			manufacturer = "GigaDevice";
+		break;
 	case 0x1C:
 		manufacturer = "Eon";
+		break;
+	case 0x2C:
+		manufacturer = "Micron";
 		break;
 	default:
 		manufacturer = "Unknown";
 		break;
 	}
 
-	printf("Manufacturer: %s (%02Xh), model: %02Xh, size: %d bytes.\n",
-	       manufacturer, buf[3], buf[4], (1U << buf[5]));
+	printf("Manufacturer: %s (%02Xh)\n", manufacturer, buf[4]);
+	printf("Device ID: %02Xh %02Xh %02Xh %02Xh (5 bytes total)\n", 
+	       buf[5], buf[6], buf[7], buf[8]);
+	printf("Flash Type: %s\n", 
+	       flash_info->type == FLASH_TYPE_NAND ? "SPI-NAND" : "SPI-NOR");
+	printf("Description: %s\n", flash_info->text_description);
+	
+	if (flash_info->type == FLASH_TYPE_NAND) {
+		uint64_t total_size = (uint64_t)flash_info->page_size * 
+		                       flash_info->pages_per_block * 
+		                       flash_info->block_count;
+		printf("NAND Configuration:\n");
+		printf("  Page size: %u bytes\n", flash_info->page_size);
+		printf("  OOB size: %u bytes\n", flash_info->oob_size);
+		printf("  Pages per block: %u\n", flash_info->pages_per_block);
+		printf("  Block count: %u\n", flash_info->block_count);
+		printf("  Total size: %llu bytes (%llu MB)\n", 
+		       (unsigned long long)total_size,
+		       (unsigned long long)(total_size / (1024 * 1024)));
+	} else {
+		/* For NOR, try to determine size from device ID (third byte) */
+		if (buf[6] >= 0x10 && buf[6] <= 0x22) {
+			uint32_t size = 1U << buf[6];
+			printf("Size: %u bytes (%u KB)\n", size, size / 1024);
+		}
+	}
 }
 
 /*

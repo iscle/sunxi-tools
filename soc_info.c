@@ -747,6 +747,24 @@ soc_info_t soc_info_table[] = {
 		.ccu_base     = H6_CCM_BASE,
 		.flags        = H6_STYLE_CLOCKS,
 	},{
+		.soc_id       = 0x1821, /* Allwinner R328-S3 */
+		.name         = "R328-S3",
+		.spl_addr     = 0x20000,
+		.scratch_addr = 0x21000,
+		.thunk_addr   = 0x2A200, .thunk_size = 0x200,
+		.swap_buffers = v831_sram_swap_buffers,
+		.sram_size    = 128 * 1024,
+		.sid_base     = 0x03006000,
+		.sid_offset   = 0x200,
+		.sid_sections = generic_2k_sid_maps,
+		.watchdog     = &wd_h6_compat,
+		.gpio_base    = H6_PIO_BASE,
+		.ccu_base     = H6_CCM_BASE,
+		.spi_base     = H6_SPI_BASE,
+		.spi_pins     = SPI_PINS(0, 2, 3, 4),
+		.spi_pinmux   = SUN50I_GPC_SPI0,
+		.flags        = H6_STYLE_CLOCKS,
+	},{
 		.swap_buffers = NULL /* End of the table */
 	}
 };
