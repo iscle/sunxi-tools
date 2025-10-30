@@ -36,6 +36,11 @@
 #define SPINAND_CMD_READ_CACHE_X2	0x3B
 #define SPINAND_CMD_READ_CACHE_X4	0x6B
 #define SPINAND_CMD_READID		0x9F
+#define SPINAND_CMD_WRITE_ENABLE	0x06
+#define SPINAND_CMD_WRITE_DISABLE	0x04
+#define SPINAND_CMD_BLOCK_ERASE		0xD8
+#define SPINAND_CMD_PROGRAM_LOAD	0x02  /* Load data to cache */
+#define SPINAND_CMD_PROGRAM_EXECUTE	0x10  /* Write cache to NAND array */
 
 /* SPI-NAND Feature Registers */
 #define SPINAND_FEATURE_STATUS		0xC0
@@ -374,25 +379,28 @@ static spi_flash_info_t *get_flash_info(uint32_t id)
 
 /*
  * Read SPI-NAND status register
+ * Reference: Allwinner spinand_getsr() -> spic0_rw() with txnum=2, rxnum=1
  */
 static uint8_t spinand_read_status(feldev_handle *dev, uint8_t *cmdbuf, 
 				    soc_info_t *soc_info)
 {
-	/* Get Feature (Status Register): 0x0F + 1 byte register address + 1 byte data */
+	/* GET FEATURE command to read status register
+	 * New protocol: [txnum][rxnum][tx_data...][rx_data...]
+	 * txnum=2, rxnum=1
+	 */
 	memset(cmdbuf, 0, 7);
-	cmdbuf[0] = 0;  /* Length high byte */
-	cmdbuf[1] = 3;  /* Length low byte (1 cmd + 1 addr + 1 data) */
-	cmdbuf[2] = SPINAND_CMD_GET_FEATURE;  /* 0x0F */
-	cmdbuf[3] = SPINAND_FEATURE_STATUS;    /* 0xC0 - status register address */
-	cmdbuf[4] = 0;  /* Placeholder for returned status byte */
-	cmdbuf[5] = 0;  /* End marker high byte */
-	cmdbuf[6] = 0;  /* End marker low byte */
+	cmdbuf[1] = 2;  /* txnum = 2 bytes to send */
+	cmdbuf[3] = 1;  /* rxnum = 1 byte to receive */
+	cmdbuf[4] = SPINAND_CMD_GET_FEATURE;  /* 0x0F */
+	cmdbuf[5] = SPINAND_FEATURE_STATUS;    /* 0xC0 - status register address */
+	/* cmdbuf[6] = space for received status byte */
 	
 	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 7);
 	aw_fel_remotefunc_execute(dev, NULL);
-	aw_fel_read(dev, soc_info->spl_addr, cmdbuf, 7);
+	/* Read status from rx_data position: 4 (header) + 2 (tx_data) = 6 */
+	aw_fel_read(dev, soc_info->spl_addr + 6, cmdbuf, 1);
 	
-	return cmdbuf[4];
+	return cmdbuf[0];
 }
 
 /*
@@ -441,40 +449,36 @@ static bool spinand_is_bad_block(feldev_handle *dev, uint32_t block_addr,
 	for (int page_in_block = 0; page_in_block < 2; page_in_block++) {
 		uint32_t page_addr = block_addr * pages_per_block + page_in_block;
 		
-		/* Step 1: Issue PAGE READ (0x13) for the page */
-		memset(cmdbuf, 0, 16);
-		cmdbuf[0] = 0;
-		cmdbuf[1] = 4;
-		cmdbuf[2] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
-		cmdbuf[3] = (page_addr >> 16) & 0xFF;
-		cmdbuf[4] = (page_addr >> 8) & 0xFF;
-		cmdbuf[5] = page_addr & 0xFF;
-		cmdbuf[6] = 0;  /* End marker */
-		cmdbuf[7] = 0;
+		/* Step 1: PAGE READ (0x13) - txnum=4, rxnum=0 */
+		memset(cmdbuf, 0, 8);
+		cmdbuf[1] = 4;  /* txnum = 4 bytes */
+		cmdbuf[4] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
+		cmdbuf[5] = (page_addr >> 16) & 0xFF;
+		cmdbuf[6] = (page_addr >> 8) & 0xFF;
+		cmdbuf[7] = page_addr & 0xFF;
 		
-		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 16);
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 8);
 		aw_fel_remotefunc_execute(dev, NULL);
 		
 		/* Step 2: Wait for page read to complete */
 		spinand_wait_ready(dev, cmdbuf, soc_info);
 		
-		/* Step 3: Read byte 2048 (1st OOB byte) using READ FROM CACHE FAST (0x0B) */
-		memset(cmdbuf, 0, 32);
-		cmdbuf[0] = 0;
-		cmdbuf[1] = 5;  /* cmd + 2 addr + 1 dummy + 1 data */
-		cmdbuf[2] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B */
-		cmdbuf[3] = (page_size >> 8) & 0xFF;  /* Column address = 2048 (start of OOB) */
-		cmdbuf[4] = page_size & 0xFF;
-		cmdbuf[5] = 0;  /* Dummy byte */
-		cmdbuf[6] = 0;  /* Bad block marker will be read here */
-		cmdbuf[7] = 0;  /* End marker */
-		cmdbuf[8] = 0;
+		/* Step 3: Read 1st OOB byte - txnum=4, rxnum=1 */
+		memset(cmdbuf, 0, 9);
+		cmdbuf[1] = 4;  /* txnum = 4 bytes */
+		cmdbuf[3] = 1;  /* rxnum = 1 byte */
+		cmdbuf[4] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B */
+		cmdbuf[5] = (page_size >> 8) & 0xFF;  /* Column address = page_size */
+		cmdbuf[6] = page_size & 0xFF;
+		cmdbuf[7] = 0;  /* Dummy byte */
+		/* cmdbuf[8] = space for bad block marker */
 		
 		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 9);
 		aw_fel_remotefunc_execute(dev, NULL);
-		aw_fel_read(dev, soc_info->spl_addr, cmdbuf, 9);
+		/* Read bad block marker from rx_data position: 4 + 4 = 8 */
+		aw_fel_read(dev, soc_info->spl_addr + 8, cmdbuf, 1);
 		
-		uint8_t bad_block_marker = cmdbuf[6];
+		uint8_t bad_block_marker = cmdbuf[0];
 		
 		/* If marker is not 0xFF, block is bad */
 		if (bad_block_marker != 0xFF) {
@@ -501,47 +505,57 @@ static void spinand_read_page(feldev_handle *dev, uint32_t page_addr,
 	uint8_t *cmdbuf = malloc(max_chunk_size);
 	uint8_t *buf8 = (uint8_t *)buf;
 	
-	/* Step 1: Page Read to Cache (0x13) - send 24-bit row address */
-	cmdbuf[0] = 0;  /* High byte of length */
-	cmdbuf[1] = 4;  /* Low byte of length (1 cmd + 3 address bytes) */
-	cmdbuf[2] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
-	cmdbuf[3] = (page_addr >> 16) & 0xFF;  /* Row address bits [23:16] */
-	cmdbuf[4] = (page_addr >> 8) & 0xFF;   /* Row address bits [15:8] */
-	cmdbuf[5] = page_addr & 0xFF;          /* Row address bits [7:0] */
-	cmdbuf[6] = 0;  /* End marker high byte */
-	cmdbuf[7] = 0;  /* End marker low byte */
+	/* Step 1: PAGE READ (0x13) - Load page from NAND array to cache
+	 * Reference: Allwinner spinand_read() function
+	 * New protocol: txnum=4, rxnum=0
+	 */
+	memset(cmdbuf, 0, 8);
+	cmdbuf[1] = 4;  /* txnum = 4 bytes to send */
+	cmdbuf[4] = SPINAND_CMD_PAGE_READ;  /* 0x13 */
+	cmdbuf[5] = (page_addr >> 16) & 0xFF;  /* Row address [23:16] */
+	cmdbuf[6] = (page_addr >> 8) & 0xFF;   /* Row address [15:8] */
+	cmdbuf[7] = page_addr & 0xFF;          /* Row address [7:0] */
 	
-	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 16);
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 8);
 	aw_fel_remotefunc_execute(dev, NULL);
 	
-	/* Step 2: Wait for page read to complete */
+	/* Step 2: Wait for PAGE READ operation to complete
+	 * Poll status register until OIP bit = 0
+	 */
 	spinand_wait_ready(dev, cmdbuf, soc_info);
 	
-	/* Step 3: Read from Cache - read in chunks if necessary */
+	/* Step 3: READ FROM CACHE (0x0B) - Read data from cache
+	 * Reference: Allwinner spinand_read() -> spic0_rw() with txnum=4, rxnum=data_size
+	 * New protocol: txnum=4 (cmd+addr+dummy), rxnum=chunk_size
+	 * 
+	 * Benefits of new protocol:
+	 * - No padding bytes sent (only 4 TX bytes instead of 4+chunk_size)
+	 * - RX buffer contains only data (no junk bytes to skip)
+	 */
 	uint32_t offset_in_page = 0;
 	while (len > 0) {
 		size_t chunk_size = len;
-		if (chunk_size > max_chunk_size - 12)
-			chunk_size = max_chunk_size - 12;
+		/* Reserve space for: 4-byte header + 4-byte TX + chunk_size RX */
+		if (chunk_size > max_chunk_size - 8)
+			chunk_size = max_chunk_size - 8;
 		
-		memset(cmdbuf, 0, max_chunk_size);
-		/* Read Cache FAST command: 0x0B + 2 byte column address + 1 dummy byte + data */
-		cmdbuf[0] = (chunk_size + 4) >> 8;
-		cmdbuf[1] = (chunk_size + 4);
-		cmdbuf[2] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B - fast read with dummy byte */
-		cmdbuf[3] = (offset_in_page >> 8) & 0xFF;  /* Column address bits [15:8] (only [11:8] used) */
-		cmdbuf[4] = offset_in_page & 0xFF;         /* Column address bits [7:0] */
-		cmdbuf[5] = 0;  /* Dummy byte (required for 0x0B fast read) */
-		/* Data will be read starting from here */
+		size_t total_size = 4 + 4 + chunk_size;
+		memset(cmdbuf, 0, total_size);
+		cmdbuf[1] = 4;  /* txnum = 4 bytes to send */
+		cmdbuf[2] = (chunk_size >> 8) & 0xFF;  /* rxnum high */
+		cmdbuf[3] = chunk_size & 0xFF;         /* rxnum low */
+		cmdbuf[4] = SPINAND_CMD_READ_CACHE_FAST;  /* 0x0B */
+		cmdbuf[5] = (offset_in_page >> 8) & 0xFF; /* Column address [15:8] */
+		cmdbuf[6] = offset_in_page & 0xFF;        /* Column address [7:0] */
+		cmdbuf[7] = 0;                            /* Dummy byte */
+		/* cmdbuf[8...] = space for chunk_size RX bytes (already zeroed) */
 		
-		/* Add end marker for batch command */
-		size_t cmd_end = 6 + chunk_size;
-		cmdbuf[cmd_end] = 0;
-		cmdbuf[cmd_end + 1] = 0;
-		
-		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, cmd_end + 2);
+		/* Transfer buffer to device and execute SPI transfer */
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, total_size);
 		aw_fel_remotefunc_execute(dev, NULL);
-		aw_fel_read(dev, soc_info->spl_addr + 6, buf8, chunk_size);
+		
+		/* Read data from rx_data position: 4 (header) + 4 (tx_data) = 8 */
+		aw_fel_read(dev, soc_info->spl_addr + 8, buf8, chunk_size);
 		
 		len -= chunk_size;
 		offset_in_page += chunk_size;
@@ -558,16 +572,19 @@ static void spinand_read_page(feldev_handle *dev, uint32_t page_addr,
 static spi_flash_info_t *detect_flash_type(feldev_handle *dev)
 {
 	soc_info_t *soc_info = dev->soc_info;
-	/* Command format: length(2) + 0x9F + 0x00 + 5 ID bytes = 9 bytes total */
-	unsigned char buf[12] = { 0, 7, 0x9F, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+	/* New protocol: [txnum_h][txnum_l][rxnum_h][rxnum_l][tx_data...][rx_space...] */
+	/* txnum = 2 (0x9F, 0x00), rxnum = 5 (manufacturer, device, 3 continuation bytes) */
+	unsigned char buf[12] = { 0, 2, 0, 5, 0x9F, 0x00, 0, 0, 0, 0, 0, 0 };
 	
 	aw_fel_write(dev, buf, soc_info->spl_addr, sizeof(buf));
 	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
 	aw_fel_remotefunc_execute(dev, NULL);
 	aw_fel_read(dev, soc_info->spl_addr, buf, sizeof(buf));
 	
-	/* buf[4]=manufacturer, buf[5]=device, buf[6]=3rd ID, buf[7]=4th ID, buf[8]=5th ID */
-	uint32_t id = (buf[4] << 16) | (buf[5] << 8) | buf[6];
+	/* RX data starts at offset 4 + txnum = 4 + 2 = 6 */
+	/* buf[6]=manufacturer, buf[7]=device, buf[8]=3rd ID */
+	uint32_t id = (buf[6] << 16) | (buf[7] << 8) | buf[8];
+	
 	return get_flash_info(id);
 }
 
@@ -575,7 +592,7 @@ static spi_flash_info_t *detect_flash_type(feldev_handle *dev)
  * Read data from SPI-NOR flash
  */
 static void spi_nor_read(feldev_handle *dev, uint32_t offset, void *buf, 
-			 size_t len, progress_cb_t progress)
+			 size_t len, progress_cb_t progress, FILE *out_file)
 {
 	soc_info_t *soc_info = dev->soc_info;
 	uint8_t *buf8 = (uint8_t *)buf;
@@ -607,11 +624,23 @@ static void spi_nor_read(feldev_handle *dev, uint32_t offset, void *buf,
 		else
 			aw_fel_write(dev, cmdbuf, soc_info->spl_addr, chunk_size + 8);
 		aw_fel_remotefunc_execute(dev, NULL);
-		aw_fel_read(dev, soc_info->spl_addr + 6, buf8, chunk_size);
+		
+		if (out_file) {
+			/* Read directly and write to file incrementally */
+			aw_fel_read(dev, soc_info->spl_addr + 6, cmdbuf, chunk_size);
+			if (fwrite(cmdbuf, 1, chunk_size, out_file) != chunk_size) {
+				fprintf(stderr, "Error writing to file\n");
+				free(cmdbuf);
+				return;
+			}
+		} else {
+			/* Read into buffer */
+			aw_fel_read(dev, soc_info->spl_addr + 6, buf8, chunk_size);
+			buf8 += chunk_size;
+		}
 
 		len -= chunk_size;
 		offset += chunk_size;
-		buf8 += chunk_size;
 		progress_update(chunk_size);
 	}
 
@@ -623,7 +652,7 @@ static void spi_nor_read(feldev_handle *dev, uint32_t offset, void *buf,
  */
 static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf, 
 			  size_t len, spi_flash_info_t *flash_info, 
-			  progress_cb_t progress)
+			  progress_cb_t progress, FILE *out_file)
 {
 	uint8_t *buf8 = (uint8_t *)buf;
 	uint32_t page_size = flash_info->page_size;
@@ -655,16 +684,26 @@ static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf,
 		
 		uint8_t *page_buf = malloc(page_size);
 		spinand_read_page(dev, page_addr, page_buf, page_size);
-		memcpy(buf8, page_buf + page_offset, read_size);
-		free(page_buf);
 		
-		buf8 += read_size;
+		if (out_file) {
+			if (fwrite(page_buf + page_offset, 1, read_size, out_file) != read_size) {
+				fprintf(stderr, "Error writing to file\n");
+				free(page_buf);
+				return;
+			}
+		} else {
+			memcpy(buf8, page_buf + page_offset, read_size);
+			buf8 += read_size;
+		}
+		
+		free(page_buf);
 		len -= read_size;
 		page_addr++;
 		progress_update(read_size);
 	}
 	
 	/* Read full pages */
+	uint8_t *page_buf = out_file ? malloc(page_size) : NULL;
 	while (len >= page_size) {
 		/* Check for bad block when entering a new block */
 		uint32_t block_addr = page_addr / pages_per_block;
@@ -677,12 +716,24 @@ static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf,
 			last_checked_block = block_addr;
 		}
 		
-		spinand_read_page(dev, page_addr, buf8, page_size);
-		buf8 += page_size;
+		if (out_file) {
+			spinand_read_page(dev, page_addr, page_buf, page_size);
+			if (fwrite(page_buf, 1, page_size, out_file) != page_size) {
+				fprintf(stderr, "Error writing to file\n");
+				free(page_buf);
+				return;
+			}
+		} else {
+			spinand_read_page(dev, page_addr, buf8, page_size);
+			buf8 += page_size;
+		}
+		
 		len -= page_size;
 		page_addr++;
 		progress_update(page_size);
 	}
+	if (page_buf)
+		free(page_buf);
 	
 	/* Read final partial page */
 	if (len > 0) {
@@ -697,10 +748,20 @@ static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf,
 			last_checked_block = block_addr;
 		}
 		
-		uint8_t *page_buf = malloc(page_size);
-		spinand_read_page(dev, page_addr, page_buf, page_size);
-		memcpy(buf8, page_buf, len);
-		free(page_buf);
+		uint8_t *final_page_buf = malloc(page_size);
+		spinand_read_page(dev, page_addr, final_page_buf, page_size);
+		
+		if (out_file) {
+			if (fwrite(final_page_buf, 1, len, out_file) != len) {
+				fprintf(stderr, "Error writing to file\n");
+				free(final_page_buf);
+				return;
+			}
+		} else {
+			memcpy(buf8, final_page_buf, len);
+		}
+		
+		free(final_page_buf);
 		progress_update(len);
 	}
 	
@@ -710,12 +771,205 @@ static void spi_nand_read(feldev_handle *dev, uint32_t offset, void *buf,
 }
 
 /*
+ * Send WRITE ENABLE command to SPI-NAND
+ * New protocol: txnum=1, rxnum=0
+ */
+static void spinand_write_enable(feldev_handle *dev)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	uint8_t cmdbuf[12];
+	
+	memset(cmdbuf, 0, sizeof(cmdbuf));
+	cmdbuf[1] = 1;  /* txnum = 1 byte */
+	cmdbuf[4] = SPINAND_CMD_WRITE_ENABLE;  /* 0x06 */
+	
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 5);
+	aw_fel_remotefunc_execute(dev, NULL);
+}
+
+/*
+ * Erase a block in SPI-NAND
+ */
+static bool spinand_erase_block(feldev_handle *dev, uint32_t block_addr)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	uint8_t cmdbuf[16];
+	uint32_t page_addr = block_addr * 64;  /* First page of block */
+	
+	/* Step 1: WRITE ENABLE */
+	spinand_write_enable(dev);
+	
+	/* Step 2: BLOCK ERASE (0xD8) - txnum=4, rxnum=0 */
+	memset(cmdbuf, 0, sizeof(cmdbuf));
+	cmdbuf[1] = 4;  /* txnum = 4 bytes */
+	cmdbuf[4] = SPINAND_CMD_BLOCK_ERASE;  /* 0xD8 */
+	cmdbuf[5] = (page_addr >> 16) & 0xFF;
+	cmdbuf[6] = (page_addr >> 8) & 0xFF;
+	cmdbuf[7] = page_addr & 0xFF;
+	
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 8);
+	aw_fel_remotefunc_execute(dev, NULL);
+	
+	/* Step 3: Wait for erase to complete */
+	spinand_wait_ready(dev, cmdbuf, soc_info);
+	
+	/* Step 4: Check status for erase failure */
+	uint8_t status = spinand_read_status(dev, cmdbuf, soc_info);
+	if (status & SPINAND_STATUS_FAIL) {
+		fprintf(stderr, "Error: Block erase failed at block %u\n", block_addr);
+		return false;
+	}
+	
+	return true;
+}
+
+/*
+ * Program (write) a page in SPI-NAND
+ */
+static bool spinand_program_page(feldev_handle *dev, uint32_t page_addr,
+				 void *buf, size_t len)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	size_t max_chunk_size = soc_info->scratch_addr - soc_info->spl_addr;
+	if (max_chunk_size > 0x1000)
+		max_chunk_size = 0x1000;
+	if (max_chunk_size > 256)
+		max_chunk_size = 256;
+	
+	uint8_t *cmdbuf = malloc(max_chunk_size);
+	uint8_t *buf8 = (uint8_t *)buf;
+	
+	/* Step 1: WRITE ENABLE */
+	spinand_write_enable(dev);
+	
+	/* Step 2: PROGRAM LOAD (0x02) - write data to cache in chunks
+	 * New protocol: txnum=3+chunk_size, rxnum=0
+	 */
+	uint32_t offset_in_page = 0;
+	while (len > 0) {
+		size_t chunk_size = len;
+		/* Reserve space for: 4-byte header + (3+chunk_size) TX */
+		if (chunk_size > max_chunk_size - 7)
+			chunk_size = max_chunk_size - 7;
+		
+		size_t txnum = 3 + chunk_size;  /* cmd + 2 addr + data */
+		size_t total_size = 4 + txnum;  /* header + tx */
+		memset(cmdbuf, 0, total_size);
+		cmdbuf[0] = (txnum >> 8) & 0xFF;  /* txnum high */
+		cmdbuf[1] = txnum & 0xFF;         /* txnum low */
+		cmdbuf[4] = SPINAND_CMD_PROGRAM_LOAD;  /* 0x02 */
+		cmdbuf[5] = (offset_in_page >> 8) & 0xFF;  /* Column address high */
+		cmdbuf[6] = offset_in_page & 0xFF;         /* Column address low */
+		
+		/* Copy data to buffer */
+		memcpy(cmdbuf + 7, buf8, chunk_size);
+		
+		aw_fel_write(dev, cmdbuf, soc_info->spl_addr, total_size);
+		aw_fel_remotefunc_execute(dev, NULL);
+		
+		len -= chunk_size;
+		offset_in_page += chunk_size;
+		buf8 += chunk_size;
+	}
+	
+	/* Step 3: PROGRAM EXECUTE (0x10) - write cache to NAND array
+	 * New protocol: txnum=4, rxnum=0
+	 */
+	memset(cmdbuf, 0, 16);
+	cmdbuf[1] = 4;  /* txnum = 4 bytes */
+	cmdbuf[4] = SPINAND_CMD_PROGRAM_EXECUTE;  /* 0x10 */
+	cmdbuf[5] = (page_addr >> 16) & 0xFF;
+	cmdbuf[6] = (page_addr >> 8) & 0xFF;
+	cmdbuf[7] = page_addr & 0xFF;
+	
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 8);
+	aw_fel_remotefunc_execute(dev, NULL);
+	
+	/* Step 4: Wait for program to complete */
+	spinand_wait_ready(dev, cmdbuf, soc_info);
+	
+	/* Step 5: Check status for program failure */
+	uint8_t status = spinand_read_status(dev, cmdbuf, soc_info);
+	
+	free(cmdbuf);
+	
+	if (status & SPINAND_STATUS_FAIL) {
+		fprintf(stderr, "Error: Page program failed at page %u\n", page_addr);
+		return false;
+	}
+	
+	return true;
+}
+
+/*
+ * Write data to SPI-NAND flash
+ */
+static void spi_nand_write(feldev_handle *dev, uint32_t offset, void *buf,
+			   size_t len, spi_flash_info_t *flash_info,
+			   progress_cb_t progress)
+{
+	uint8_t *buf8 = (uint8_t *)buf;
+	uint32_t page_size = flash_info->page_size;
+	uint32_t pages_per_block = flash_info->pages_per_block;
+	uint32_t page_addr = offset / page_size;
+	uint32_t page_offset = offset % page_size;
+	
+	if (page_offset != 0) {
+		fprintf(stderr, "Error: SPI-NAND write must be page-aligned (offset must be multiple of %u)\n",
+			page_size);
+		return;
+	}
+	
+	prepare_spi_batch_data_transfer(dev, dev->soc_info->spl_addr);
+	progress_start(progress, len);
+	
+	uint32_t current_block = 0xFFFFFFFF;
+	
+	while (len > 0) {
+		uint32_t block_addr = page_addr / pages_per_block;
+		
+		/* Check if we need to erase a new block */
+		if (block_addr != current_block) {
+			/* Check for bad block */
+			if (spinand_is_bad_block(dev, block_addr, flash_info)) {
+				fprintf(stderr, "Error: Cannot write to bad block %u\n", block_addr);
+				return;
+			}
+			
+			printf("Erasing block %u...\n", block_addr);
+			if (!spinand_erase_block(dev, block_addr)) {
+				fprintf(stderr, "Error: Failed to erase block %u\n", block_addr);
+				return;
+			}
+			current_block = block_addr;
+		}
+		
+		/* Write one page */
+		size_t write_size = page_size;
+		if (write_size > len)
+			write_size = len;
+		
+		if (!spinand_program_page(dev, page_addr, buf8, write_size)) {
+			fprintf(stderr, "Error: Failed to program page %u\n", page_addr);
+			return;
+		}
+		
+		buf8 += write_size;
+		len -= write_size;
+		page_addr++;
+		progress_update(write_size);
+	}
+}
+
+/*
  * Read data from the SPI flash. Use the first 4KiB of SRAM as the data buffer.
  * Automatically detects and supports both SPI-NOR and SPI-NAND.
+ * If out_file is provided, data will be written incrementally to the file.
+ * Otherwise, data will be written to the provided buffer.
  */
 void aw_fel_spiflash_read(feldev_handle *dev,
 			  uint32_t offset, void *buf, size_t len,
-			  progress_cb_t progress)
+			  progress_cb_t progress, FILE *out_file)
 {
 	void *backup = backup_sram(dev);
 
@@ -732,9 +986,9 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 	       flash_info->text_description);
 	
 	if (flash_info->type == FLASH_TYPE_NAND) {
-		spi_nand_read(dev, offset, buf, len, flash_info, progress);
+		spi_nand_read(dev, offset, buf, len, flash_info, progress, out_file);
 	} else {
-		spi_nor_read(dev, offset, buf, len, progress);
+		spi_nor_read(dev, offset, buf, len, progress, out_file);
 	}
 
 	restore_sram(dev, backup);
@@ -824,44 +1078,58 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 	void *backup = backup_sram(dev);
 	uint8_t *buf8 = (uint8_t *)buf;
 
-	spi_flash_info_t *flash_info = &default_spi_nor_info; /* FIXME: detect flash type */
-
-	if ((offset % flash_info->small_erase_size) != 0) {
-		fprintf(stderr, "aw_fel_spiflash_write: 'addr' must be %d bytes aligned\n",
-		        flash_info->small_erase_size);
-		exit(1);
+	if (!spi0_init(dev)) {
+		restore_sram(dev, backup);
+		return;
 	}
 
-	if (!spi0_init(dev))
-		return;
-
-	progress_start(progress, len);
-	while (len > 0) {
-		size_t write_count;
-		if ((offset % flash_info->large_erase_size) != 0 ||
-							len < flash_info->large_erase_size) {
-
-			write_count = flash_info->small_erase_size;
-			if (write_count > len)
-				write_count = len;
-			aw_fel_spiflash_write_helper(dev, offset, buf8,
-				write_count,
-				flash_info->small_erase_size, flash_info->small_erase_cmd,
-				flash_info->program_size, flash_info->program_cmd);
-		} else {
-			write_count = flash_info->large_erase_size;
-			if (write_count > len)
-				write_count = len;
-			aw_fel_spiflash_write_helper(dev, offset, buf8,
-				write_count,
-				flash_info->large_erase_size, flash_info->large_erase_cmd,
-				flash_info->program_size, flash_info->program_cmd);
+	/* Detect flash type */
+	spi_flash_info_t *flash_info = detect_flash_type(dev);
+	
+	printf("Writing to %s flash: %s\n", 
+	       flash_info->type == FLASH_TYPE_NAND ? "NAND" : "NOR",
+	       flash_info->text_description);
+	
+	if (flash_info->type == FLASH_TYPE_NAND) {
+		/* SPI-NAND write path */
+		spi_nand_write(dev, offset, buf, len, flash_info, progress);
+	} else {
+		/* SPI-NOR write path (existing code) */
+		if ((offset % flash_info->small_erase_size) != 0) {
+			fprintf(stderr, "aw_fel_spiflash_write: 'addr' must be %d bytes aligned\n",
+				flash_info->small_erase_size);
+			restore_sram(dev, backup);
+			return;
 		}
 
-		len    -= write_count;
-		offset += write_count;
-		buf8   += write_count;
-		progress_update(write_count);
+		progress_start(progress, len);
+		while (len > 0) {
+			size_t write_count;
+			if ((offset % flash_info->large_erase_size) != 0 ||
+								len < flash_info->large_erase_size) {
+
+				write_count = flash_info->small_erase_size;
+				if (write_count > len)
+					write_count = len;
+				aw_fel_spiflash_write_helper(dev, offset, buf8,
+					write_count,
+					flash_info->small_erase_size, flash_info->small_erase_cmd,
+					flash_info->program_size, flash_info->program_cmd);
+			} else {
+				write_count = flash_info->large_erase_size;
+				if (write_count > len)
+					write_count = len;
+				aw_fel_spiflash_write_helper(dev, offset, buf8,
+					write_count,
+					flash_info->large_erase_size, flash_info->large_erase_cmd,
+					flash_info->program_size, flash_info->program_cmd);
+			}
+
+			len    -= write_count;
+			offset += write_count;
+			buf8   += write_count;
+			progress_update(write_count);
+		}
 	}
 
 	restore_sram(dev, backup);
@@ -875,7 +1143,9 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 {
 	soc_info_t *soc_info = dev->soc_info;
 	const char *manufacturer;
-	unsigned char buf[12] = { 0, 7, 0x9F, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+	/* New protocol: [txnum_h][txnum_l][rxnum_h][rxnum_l][tx_data...][rx_space...] */
+	/* txnum = 2 (0x9F, 0x00), rxnum = 5 (manufacturer, device, 3 continuation bytes) */
+	unsigned char buf[12] = { 0, 2, 0, 5, 0x9F, 0x00, 0, 0, 0, 0, 0, 0 };
 	void *backup = backup_sram(dev);
 
 	if (!spi0_init(dev))
@@ -888,17 +1158,18 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 
 	restore_sram(dev, backup);
 
-	/* buf[4]=manufacturer, buf[5]=device, buf[6]=3rd ID, buf[7]=4th ID, buf[8]=5th ID */
+	/* RX data starts at offset 4 + txnum = 4 + 2 = 6 */
+	/* buf[6]=manufacturer, buf[7]=device, buf[8]=3rd ID, buf[9]=4th ID, buf[10]=5th ID */
 	/* Assume that the MISO pin is either pulled up or down */
-	if (buf[4] == 0x00 || buf[4] == 0xFF) {
+	if (buf[6] == 0x00 || buf[6] == 0xFF) {
 		printf("No SPI flash detected.\n");
 		return;
 	}
 
-	uint32_t id = (buf[4] << 16) | (buf[5] << 8) | buf[6];
+	uint32_t id = (buf[6] << 16) | (buf[7] << 8) | buf[8];
 	spi_flash_info_t *flash_info = get_flash_info(id);
 
-	switch (buf[4]) {
+	switch (buf[6]) {
 	case 0xEF:
 		manufacturer = "Winbond";
 		break;
@@ -907,7 +1178,7 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 		break;
 	case 0xC8:
 		/* C8 is used by both GigaDevice and ESMT */
-		if (buf[5] == 0x01)
+		if (buf[7] == 0x01)
 			manufacturer = "ESMT";
 		else
 			manufacturer = "GigaDevice";
@@ -923,9 +1194,9 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 		break;
 	}
 
-	printf("Manufacturer: %s (%02Xh)\n", manufacturer, buf[4]);
+	printf("Manufacturer: %s (%02Xh)\n", manufacturer, buf[6]);
 	printf("Device ID: %02Xh %02Xh %02Xh %02Xh (5 bytes total)\n", 
-	       buf[5], buf[6], buf[7], buf[8]);
+	       buf[7], buf[8], buf[9], buf[10]);
 	printf("Flash Type: %s\n", 
 	       flash_info->type == FLASH_TYPE_NAND ? "SPI-NAND" : "SPI-NOR");
 	printf("Description: %s\n", flash_info->text_description);

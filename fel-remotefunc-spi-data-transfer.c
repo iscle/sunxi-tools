@@ -30,21 +30,19 @@ typedef unsigned char u8;
 #define writeb(v, addr)		(*((volatile u8 *)(addr)) = (u8)(v))
 
 /*
- * This is a basic full-duplex SPI data transfer function (we are sending a
- * block of data and receiving the same amount of data back), doing the job
- * without any help from DMA. And because we can be running in some rather
- * adverse conditions (with default PMIC settings, low CPU clock speed and
- * CPU caches disabled), it is necessary to use 32-bit accesses to read/write
- * the FIFO buffers. As a result, Allwinner A13 with the default 408MHz CPU
- * clock speed can successfully handle at least 12 MHz SPI clock speed.
+ * SPI data transfer with FIFO management for any size transfer.
  *
- * Supports both sun4i and sun6i variants of the SPI controller (they only
- * need different hardware register addresses passed as arguments).
+ * Handles full-duplex SPI properly:
+ * - During TX phase: send real data, discard junk RX
+ * - During RX phase: send dummy (hardware auto), store real RX
+ * - Manages 64-byte FIFO to prevent overflow
  */
-static void inline __attribute((always_inline)) spi_data_transfer(void *buf,
-							   u32   bufsize,
+static void inline __attribute((always_inline)) spi_data_transfer(u8 *txbuf,
+							   u32 txnum,
+							   u8 *rxbuf,
+							   u32 rxnum,
 							   void *spi_ctl_reg,
-							   u32   spi_ctl_xch_bitmask,
+							   u32 spi_ctl_xch_bitmask,
 							   void *spi_fifo_reg,
 							   void *spi_tx_reg,
 							   void *spi_rx_reg,
@@ -52,89 +50,94 @@ static void inline __attribute((always_inline)) spi_data_transfer(void *buf,
 							   void *spi_tc_reg,
 							   void *spi_bcc_reg)
 {
-	u32  cnt;
-	u32  rxsize  = bufsize;
-	u32  txsize  = bufsize;
-	u8  *rxbuf8 = buf;
-	u8  *txbuf8 = buf;
-	u32 *rxbuf;
-	u32 *txbuf;
-	u32  cpsr;
+	u32 tx_sent = 0;
+	u32 rx_received = 0;
+	u32 total_bytes = txnum + rxnum;
+	u32 timeout;
 
-	/* sun6i uses 3 registers, sun4i only needs 2 */
-	writel(bufsize, spi_bc_reg);
-	writel(bufsize, spi_tc_reg);
+	/* Configure SPI transfer size */
+	writel(txnum, spi_tc_reg);       /* MTC = TX bytes */
+	writel(total_bytes, spi_bc_reg); /* MBC = total clocks */
 	if (spi_bcc_reg)
-		writel(bufsize, spi_bcc_reg);
+		writel(total_bytes, spi_bcc_reg);
 
-	/* Fill the TX buffer with some initial data */
-	cnt = (-(u32)txbuf8 & 3) + 60;
-	if (cnt > txsize)
-		cnt = txsize;
-	while (cnt-- > 0) {
-		writeb(*txbuf8++, spi_tx_reg);
-		txsize--;
+	/* Pre-fill TX FIFO (up to 60 bytes to leave room) */
+	while (tx_sent < txnum && tx_sent < 60) {
+		writeb(txbuf[tx_sent], spi_tx_reg);
+		tx_sent++;
 	}
 
-	/* Temporarily disable IRQ & FIQ */
-	asm volatile("mrs %0, cpsr" : "=r" (cpsr));
-	asm volatile("msr cpsr_c, %0" :: "r" (cpsr | 0xC0));
-
-	/* Start the data transfer */
+	/* Start the SPI transfer */
 	writel(readl(spi_ctl_reg) | spi_ctl_xch_bitmask, spi_ctl_reg);
 
-	/* Read the initial unaligned part of the data */
-	cnt = (-(u32)rxbuf8 & 3);
-	if (cnt > rxsize)
-		cnt = rxsize;
-	while (cnt > 0) {
+	/* Main transfer loop - handle TX and RX with FIFO management */
+	while (rx_received < total_bytes) {
 		u32 fiforeg = readl(spi_fifo_reg);
-		int rxfifo = fiforeg & 0x7F;
-		if (rxfifo > 0) {
-			*rxbuf8++ = readb(spi_rx_reg);
-			cnt--;
-			rxsize--;
+		u32 rxfifo = fiforeg & 0x7f;         /* RX FIFO count */
+		u32 txfifo = (fiforeg >> 16) & 0x7f; /* TX FIFO count */
+
+		/* Drain RX FIFO */
+		while (rxfifo > 0) {
+			u8 byte = readb(spi_rx_reg);
+			
+			/* Discard junk during TX phase, store real data during RX phase */
+			if (rx_received >= txnum) {
+				rxbuf[rx_received - txnum] = byte;
+			}
+			
+			rx_received++;
+			rxfifo--;
+		}
+
+		/* Refill TX FIFO (keep it under 60 to prevent overflow) */
+		while (txfifo < 60 && tx_sent < txnum) {
+			writeb(txbuf[tx_sent], spi_tx_reg);
+			tx_sent++;
+			txfifo++;
 		}
 	}
 
-	/* Fast processing of the aligned part (read/write 32-bit at a time) */
-	rxbuf = (u32 *)rxbuf8;
-	txbuf = (u32 *)txbuf8;
-	while (rxsize >= 4) {
-		u32 fiforeg = readl(spi_fifo_reg);
-		int rxfifo = fiforeg & 0x7F;
-		int txfifo = (fiforeg >> 16) & 0x7F;
-		if (rxfifo >= 4) {
-			*rxbuf++ = readl(spi_rx_reg);
-			rxsize -= 4;
-		}
-		if (txfifo < 60 && txsize >= 4) {
-			writel(*txbuf++, spi_tx_reg);
-			txsize -= 4;
-		}
-	}
-
-	/* Handle the trailing part pf the data */
-	rxbuf8 = (u8 *)rxbuf;
-	txbuf8 = (u8 *)txbuf;
-	while (rxsize >= 1) {
-		u32 fiforeg = readl(spi_fifo_reg);
-		int rxfifo = fiforeg & 0x7F;
-		int txfifo = (fiforeg >> 16) & 0x7F;
-		if (rxfifo >= 1) {
-			*rxbuf8++ = readb(spi_rx_reg);
-			rxsize -= 1;
-		}
-		if (txfifo < 60 && txsize >= 1) {
-			writeb(*txbuf8++, spi_tx_reg);
-			txsize -= 1;
-		}
-	}
-
-	/* Restore CPSR */
-	asm volatile("msr cpsr_c, %0" :: "r" (cpsr));
+	/* Wait for transfer to complete */
+	timeout = 0xfffff;
+	while ((readl(spi_ctl_reg) & spi_ctl_xch_bitmask) && timeout--)
+		;
 }
 
+/*
+ * Single SPI transfer function - executes one command per call.
+ * 
+ * Buffer format (simple and efficient):
+ *   [2-byte txnum][2-byte rxnum][tx_data...][space for rx_data...]
+ * 
+ * Where:
+ * - txnum (big-endian): Number of bytes to transmit
+ * - rxnum (big-endian): Number of bytes to receive
+ * - tx_data: txnum bytes of data to send (command + address)
+ * - rx_data: rxnum bytes will be stored here after transfer
+ * 
+ * Examples:
+ * 
+ * 1. PAGE READ command (no data to receive):
+ *    [0x00][0x04][0x00][0x00][0x13][page_h][page_m][page_l]
+ *     └─tx=4──┘ └─rx=0──┘ └────── 4 TX bytes ──────┘
+ * 
+ * 2. GET FEATURE (read 1 status byte):
+ *    [0x00][0x02][0x00][0x01][0x0F][0xC0][__]
+ *     └─tx=2──┘ └─rx=1──┘ └─2 TX─┘ └RX┘
+ *    After: last byte [__] contains status
+ * 
+ * 3. READ FROM CACHE (read 2048 bytes):
+ *    [0x00][0x04][0x08][0x00][0x0B][ca_h][ca_l][dummy][... 2048 bytes ...]
+ *     └─tx=4──┘ └rx=2048┘ └──── 4 TX bytes ────┘ └─ 2048 RX bytes ─┘
+ *    After: 2048 bytes filled with actual data (no junk)
+ * 
+ * Benefits:
+ * - No end markers needed (one command per call)
+ * - No unnecessary padding bytes sent
+ * - RX buffer contains only useful data (no junk to skip)
+ * - Matches Allwinner spic0_rw(txnum, txbuf, rxnum, rxbuf) exactly
+ * - Simpler protocol, easier to debug
+ */
 void spi_batch_data_transfer(u8   *buf,
 			     void *spi_ctl_reg,
 			     u32   spi_ctl_xch_bitmask,
@@ -145,43 +148,14 @@ void spi_batch_data_transfer(u8   *buf,
 			     void *spi_tc_reg,
 			     void *spi_bcc_reg)
 {
-	u8 wait_for_completion_cmd[2];
-	u8 *backup_buf;
-	u32 bufsize;
+	u32 txnum = (buf[0] << 8) | buf[1];
+	u32 rxnum = (buf[2] << 8) | buf[3];
+	u8 *txbuf = buf + 4;
+	u8 *rxbuf = buf + 4 + txnum;
 
-	while (1) {
-		u32 code = (buf[0] << 8) | buf[1];
-
-		/* End of data */
-		if (code == 0)
-			return;
-
-		if (code == 0xFFFF) {
-			/* Wait for completion, part 1 */
-			backup_buf = buf;
-			buf = wait_for_completion_cmd;
-			wait_for_completion_cmd[0] = 0x05;
-			bufsize = 2;
-		} else {
-			/* Normal buffer */
-			buf += 2;
-			bufsize = code;
-		}
-
-		spi_data_transfer(buf, bufsize, spi_ctl_reg, spi_ctl_xch_bitmask,
-						spi_fifo_reg, spi_tx_reg, spi_rx_reg,
-						spi_bc_reg, spi_tc_reg, spi_bcc_reg);
-		buf += bufsize;
-
-		if (code == 0xFFFF) {
-			/* Wait for completion, part 2 */
-			buf = backup_buf;
-			if (wait_for_completion_cmd[1] & 1) {
-				/* Still busy */
-				continue;
-			}
-			/* Advance to the next code */
-			buf = backup_buf + 2;
-		}
-	}
+	/* Perform the SPI transfer */
+	spi_data_transfer(txbuf, txnum, rxbuf, rxnum,
+			  spi_ctl_reg, spi_ctl_xch_bitmask,
+			  spi_fifo_reg, spi_tx_reg, spi_rx_reg,
+			  spi_bc_reg, spi_tc_reg, spi_bcc_reg);
 }

@@ -1480,11 +1480,21 @@ int main(int argc, char **argv)
 			aw_fel_spiflash_info(handle);
 		} else if (strcmp(argv[1], "spiflash-read") == 0 && argc > 4) {
 			size_t size = strtoul(argv[3], NULL, 0);
-			void *buf = malloc(size);
-			aw_fel_spiflash_read(handle, strtoul(argv[2], NULL, 0), buf, size,
-					     pflag_active ? progress_bar : NULL);
-			save_file(argv[4], buf, size);
-			free(buf);
+			
+			/* Open file for incremental writing */
+			FILE *out_file = fopen(argv[4], "wb");
+			if (!out_file) {
+				fprintf(stderr, "Failed to open output file '%s': %s\n",
+					argv[4], strerror(errno));
+				exit(1);
+			}
+			
+			/* Read and write incrementally (no large buffer needed) */
+			aw_fel_spiflash_read(handle, strtoul(argv[2], NULL, 0), NULL, size,
+					     pflag_active ? progress_bar : NULL, out_file);
+			
+			fclose(out_file);
+			printf("Data written to %s\n", argv[4]);
 			skip=4;
 		} else if (strcmp(argv[1], "spiflash-write") == 0 && argc > 3) {
 			size_t size;

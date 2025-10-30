@@ -20,10 +20,11 @@
 
 #include "fel_lib.h"
 #include "progress.h"
+#include <stdio.h>
 
 void aw_fel_spiflash_read(feldev_handle *dev,
 			  uint32_t offset, void *buf, size_t len,
-			  progress_cb_t progress);
+			  progress_cb_t progress, FILE *out_file);
 void aw_fel_spiflash_write(feldev_handle *dev,
 			   uint32_t offset, void *buf, size_t len,
 			   progress_cb_t progress);
